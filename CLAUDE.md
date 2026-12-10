@@ -163,7 +163,8 @@ return { get_config = function(args) ... end, set_config = function(args) ... en
 | `/etc/nginx/gl-conf.d/mudimodem.conf` | aliases SPA `/views/gl-sdk4-ui-mudimodem*` + `/mudimodem/` onto the persist tree |
 | `/usr/share/oui/menu.d/mudimodem.json` | menu registration **+ `global_sockets`** (§2) — the read path |
 | `/usr/sbin/mudimodem-revert` | detached auto-revert watchdog + ssh panic-restore |
-| `/usr/sbin/mudimodem-lcddeps` | LCD python dep guard + post-FOTA self-heal (§9); **single source of truth for the dep list** — `install.sh` and both LCD init scripts call it |
+| `/usr/sbin/mudimodem-lcddeps` | Python dep guard + post-FOTA self-heal (§9). **Single source of truth for the package list.** `check` is the LCD imports; `check-runtime` is the interpreter only. install.sh, the LCD inits, collectd, and speedtestd all call it |
+| `/usr/sbin/mudimodem-rollback` | Deploy/install snapshot of the previous code under `/etc/mudimodem/rollback` (FOTA-kept, pruned to 2). Not `/root` |
 | `/www/mudimodem/at-library.json.gz` | community AT command library (§7a); static, axios-fetched |
 | `/usr/lib/mudimodem/mudimodem-at.py` | our own AT channel on `/dev/at_mdm0` (§7a); backend spawns it |
 | `/www/views/gl-sdk4-ui-mudimodem-console.common.js.gz` | the AT-console tab chunk (lazy-loaded) |
@@ -238,12 +239,40 @@ administering over. So changes are **confirm-or-revert**.
 
 Payoffs: survives nginx reload, and the same script is the **ssh-callable panic restore**.
 
-**Known-good full band lists** (from MudiUI §7 — the panic restore writes these):
-- SA: `AT+QNWPREFCFG="nr5g_band",2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78`
-- NSA: `AT+QNWPREFCFG="nsa_nr5g_band",2:5:7:12:14:25:26:30:38:41:48:66:71:77:78`
-- ✅ **These two lists are exactly the module-supported sets** (verified 2026-07-17 against
-  `cellular.modem info`, band-for-band). "Known-good" is a misnomer: it isn't a curated safe subset,
-  it's simply *everything the module supports*. Note that is **not** everything that *works* — see §5a.
+**Known-good = everything the module supports**, not a curated safe subset. "Known-good" is a
+misnomer: it is simply the module's own set. That is **not** everything that *works* — policy
+still narrows it (§5a).
+
+`mudimodem-revert panic` writes **SA, NSA, and LTE**. It does not hardcode the NA list
+(issue #11 — that list drops n1/n3/n20/n28 on an RG650V-EU). Resolution order:
+
+1. **Live** `ubus call cellular.modem info '{}'` → `.band` (`LTE` / `NR-SA` / `NR-NSA`).
+   Accepts firmware 4.8's wrapped `modems[]` (first entry; Lua `.modems[1]`) and 4.10's
+   flat object. A successful read is cached at `/etc/mudimodem/supported-bands`
+   (`/etc/mudimodem/` is already in `keep.d`, so the cache survives FOTA).
+2. **That cache**, when live info is unavailable.
+3. **Published list for the detected model** — `name` from the info blob, else `ATI`
+   (`RG650V-EU` / `RG650VEU` vs `RG650V-NA` / `RG650VNA`).
+4. **Last resort** — the NA lists below, with a **WARNING** in the revert log. This can
+   drop EU bands if the region could not be detected.
+
+Each band write must return `OK`, and the list is read back (order ignored) before
+`panic complete`. Any miss exits non-zero and does not log success. Confirm-or-revert of
+an experiment still writes the saved previous values and does not use this resolution.
+`mudimodem-revert bands` prints the resolved lists and sends no AT; the LCD n71 toggle
+uses it and refuses the lock when 71 is not in the module SA set.
+
+NA (RG650V-NA). SA and NSA verified 2026-07-17 against `cellular.modem info` on the
+maintainer's box. LTE is the GL-E5800NA published LTE-FDD+TDD set (the 19-band
+`lte_band` that box had configured: the 17-band policy plus B7 and B38):
+- SA: `2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78`
+- NSA: `2:5:7:12:14:25:26:30:38:41:48:66:71:77:78`
+- LTE: `2:4:5:7:12:13:14:17:25:26:29:30:38:41:42:43:48:66:71`
+
+EU (GL-E5800EU column on the GL product page — **not** verified on EU hardware; live
+info wins when the module answers). On that page NSA and SA are the same list:
+- SA/NSA: `1:3:5:7:8:20:26:28:38:40:41:75:77:78`
+- LTE: `1:3:5:7:8:20:28:32:38:40:41:42:43`
 
 ## 5a. ⭐ The three-layer band model (verified 2026-07-17 — the core domain insight)
 
@@ -559,13 +588,40 @@ router and searchable. It's a differentiator no router UI has.
   4.8.5 → 4.10.0 FOTA every MudiModem file came back and `site-packages` held nothing but
   `README.txt`; both LCD services crash-looped on `ModuleNotFoundError` while `gl_screen` kept the
   panel. **The web admin was completely unaffected**, which is exactly what makes this look like an
-  LCD bug instead of an upgrade artefact — check `python3 -c "import numpy, evdev, PIL"` first.
-  Fix: **`/usr/sbin/mudimodem-lcddeps`** (§5) — the init scripts run `check` before opening a procd
-  instance and spawn `heal` if it fails, so a dep-less box **defers** instead of crash-looping.
+  LCD bug instead of an upgrade artefact — confirm the LCD imports, and do not trust python's exit
+  code. A zero-byte `/usr/bin/python3.11` is ENOEXEC; BusyBox ash re-executes it as an empty shell
+  script, so `python3 -c ...` exits 0 and prints nothing (GL-E5800 4.10.2, issue #6).
+  Fix: **`/usr/sbin/mudimodem-lcddeps`** (§5) — `check` requires the sentinel `LCDDEPS_OK` on stdout
+  after numpy, evdev and PIL import. The LCD init scripts run `check` before opening a procd
+  instance and spawn `heal` if it fails, so a dep-less **or interpreter-dead** box **defers** instead of
+  crash-looping. A failed probe `--force-reinstall`s `python3-base`, `libpython3-3.11` and
+  `python3-light` with the LCD module packages, then re-verifies.
+  **`check-runtime`** is the same sentinel with no LCD modules. `mudimodem-collectd` and
+  `mudimodem-speedtestd` gate on it. They are Python too, and a keep-settings FOTA (4.10.2 →
+  4.10.4, MudiModem 1.8.3) left both dead: `/usr/bin/python3` was absent, each exec exited 127,
+  and procd's default respawn (5 tries) gave up before `heal` reinstalled the interpreter. The
+  LCD services had already deferred, which is why only they came back. `heal` now starts every
+  *enabled* service whose probe passes — collector and scheduler once the runtime sentinel
+  prints, the panel only once the LCD imports do, and only when those inits exist. A panel-less
+  box gets the interpreter packages and not numpy. install.sh and deploy.sh set
+  `MUDIMODEM_NO_HEAL=1` on their service restarts so that restart does not background a second
+  opkg next to `lcddeps install`. There is no cron, and the glbattlimit init/hotplug are shell.
+  The AT tool, library tool, and one-shot speedtest runner are spawned by RPC, not at boot.
   ⇒ **Any new add-on dependency that is an opkg package needs the same treatment; listing it in
   `keep.d` is the wrong instinct** — 30 MB of numpy would land on `/dev/mmcblk0p66`, the partition
   that filled to 100% (a runaway `ipacm_log.txt`) and silently killed a firmware upgrade on
   2026-08-18, and it breaks anyway the moment a firmware ships a different Python minor.
+- **Rollback copies do not belong in the root home directory.** abfota copies only keep.d paths
+  under `/etc /usr /lib /bin /sbin /data /var`. A tree under `/root` (the root user's home) is
+  dropped. `install.sh` and `tools/deploy.sh` snapshot the previous *code* — sbin, inits, the rpc
+  plugin, the small helpers — into `/etc/mudimodem/rollback/<timestamp>/` before overwriting it,
+  prune to the two newest, and skip a file over 256 KB. History, speedtest results, and user json
+  stay where they already live (`/etc/mudimodem/`, already in keep.d) and are not copied again.
+  The UI chunks already have a FOTA copy under `/usr/share/mudimodem/`. If a leftover
+  `/root/mudimodem-rollback`, `mudimodem-backup`, or `mudimodem-prev` directory (or a timestamped
+  sibling) is still on disk and under 1.5 MB, `snapshot` moves it into the keep path. The repo
+  itself never wrote those `/root` paths; they are the on-device trees a FOTA deletes.
+  `keep.d` lists `/usr/sbin/mudimodem-rollback` and `/etc/mudimodem/rollback/`.
 - Band/cell lock persists in **modem NV** — it survives reflash *and* factory reset. The panic
   restore is the only way back.
 - The Mudi is a travel router on cellular — reachability is intermittent by design.
@@ -593,7 +649,8 @@ MudiModem/
 │   ├── at-library.snapshot.json ← baked fallback; sources in kevinherzig/mudi7-at-library (§7a)
 │   ├── rpc/mudimodem            ← backend, incl. get_lcd/set_lcd (§12, 2026-07-24 merge)
 │   ├── sbin/mudimodem-collectd  ← single modem-read daemon; broadcasts over Unix socket + latest.json
-│   ├── sbin/mudimodem-lcddeps   ← LCD python dep guard + post-FOTA self-heal (§9)
+│   ├── sbin/mudimodem-lcddeps   ← Python dep guard + post-FOTA self-heal (§9)
+│   ├── sbin/mudimodem-rollback  ← pre-deploy code snapshot under /etc/mudimodem/rollback
 │   ├── upgrade/keep.d/mudimodem ← A/B FOTA keep list (e5800; see §9)
 │   ├── nginx/mudimodem.conf     ← gl-conf.d alias: SPA URLs → /usr/share/mudimodem/www
 │   └── lcd/                     ← vendored MudiUI front-LCD renderer (mudi.py, mudi-watch.py,
@@ -604,7 +661,10 @@ MudiModem/
 │   ├── verify.sh                ← on-device assertions (files, JSON parse, gzip_static, eval, backend, watchdog)
 │   └── mudimodem-at.py          ← our own AT channel on /dev/at_mdm0 (Python stdlib; Phase 3 console)
 ├── test/chunk.test.js           ← local Node test: evals the chunk exactly as the SPA does
-├── test/lcddeps.test.sh         ← stubbed opkg/python3: dep guard, ordering, force-reinstall, deferral
+├── test/lcddeps.test.sh         ← stubbed opkg/python3: sentinel, no-op interpreter, ordering, force-reinstall, deferral
+├── test/pydeps-boot.test.sh     ← collectd/speedtestd defer when check-runtime fails; no procd instance
+├── test/rollback.test.sh        ← snapshots under /etc/mudimodem/rollback, prune, legacy /root move
+├── test/install-order.test.sh   ← install.sh defines fetch/grab before the snapshot call
 ├── test/battery-chunk.test.js       ← evals the battery chunk; lane domains, reduce, gaps
 ├── test/backend-battery-history.test.lua
 ├── test/test_collectd.py        ← collectd broadcast socket + latest.json test
@@ -756,13 +816,13 @@ MudiModem/
   normalized overlay, because normalizing destroys the one value that matters: `cur == 0` must
   read as ZERO. The charge-limit form **moved out of the Config tab** into this chunk (one owner).
   ⚠️ **Unit traps, verified on box:** `current_now` is **mA already** (the Linux power_supply class
-  normally uses µA — `glbattlimit` line 166 documents mA, and the physics agree), signed
+  normally uses µA — `glbattlimit` line 221 documents mA, and the physics agree), signed
   **+charging / −discharging**. Meanwhile `voltage_now` on the same node is µV and the *charger*
   node's limits are µA. Convert per node.
   ⚠️⚠️ **`cur == 0 && online == 1` does NOT by itself mean "the limiter is engaged"** — it means
   only that **charging stopped**, and it cannot say why. This cost a full review cycle, twice, in
   opposite directions. **`glbattlimit` blocks by setting the buck `vreg` BELOW the cell voltage
-  (`src/sbin/glbattlimit` ~line 74) — which is exactly what makes the charger report
+  (`src/sbin/glbattlimit` ~line 80) — which is exactly what makes the charger report
   `status=Full` + `charge_type=Trickle`.** So `status` cannot disambiguate either: the limiter
   *manufactures* the full-battery signature. Measured live 2026-07-28 with the limiter active at an
   80 % GUI target: `capacity=71` (= `gui_to_gauge(80)` exactly), `current_now=0`, `online=1`,
@@ -775,6 +835,17 @@ MudiModem/
   fields degrade to `idle`, never to a confident `full`/`blocked`.
   Spec: `docs/superpowers/specs/2026-07-27-battery-tab-history-design.md`;
   plan: `docs/superpowers/plans/2026-07-27-battery-tab-history.md`.
+- ✅ **glbattlimit one watcher (issue #7)** — the vendored `src/sbin/glbattlimit` now matches
+  ChiliApple/mudi7-battery-limit `7cb885a` (jayck88, 2026-07-29). A second `on` during the
+  watcher's `sleep` used to let the old TERM trap delete the new PID file; the i2c hotplug
+  then started another `_watch`, and `status`/`off` saw only the pid file.   The script takes
+  a mkdir lock around `on`/`off`, SIGKILLs a watcher whose trap is stuck behind `sleep`, and
+  removes the PID/limit files only when they still name that process. On top of that
+  upstream revision, a busy lock aborts instead of starting a second teardown, a reused
+  lock pid is reclaimed, signals are re-checked against `/proc` cmdline, and an `on` that
+  finds the charger already unplugged restores factory `vreg` (SIGKILL skips the watcher's
+  own restore). GUI conversion, the sysfs gate, and the hotplug/init/rpc wiring are unchanged.
+  Bump to 1.8.1.
 - 🔭 Later: `install.sh`/`uninstall.sh` (device-guarded + idempotent, mirroring MudiUI's); register
   the watchdog `boot-check` in a boot hook; an ipk. (`/etc/sysupgrade.conf` itself is already
   handled by `deploy.sh` — see the corrected bullet below.)
@@ -812,7 +883,7 @@ MudiModem/
    `=4` baseline → `=1` → `=4` again, confirm `<CEFS_backup_cnt>` incremented.
    ❓ Unknown whether it even covers band config (it backs up the modem *file system*).
 3. **`AT+QNWPREFCFG="restore_band"`** — takes no argument ⇒ an **action**, not a query. **Do not run
-   it to look.** Likely a better panic path than our hardcoded list. Verify off the box's only link.
+   it to look.** Likely a better panic path than the published NA/EU fallback lists. Verify off the box's only link.
 4. **Band→frequency table** — MHz labels in the UI are *ours*; source from **3GPP TS 38.101-1 (NR) /
    36.101 (LTE)**, not memory. The whole spectrum-ordering design rests on them being right.
 5. **Is `policy_band` writable?** `policy_mode` exists (undocumented). If policy can be widened, §5a
@@ -843,6 +914,38 @@ MudiModem/
   `heal` (waits ≤10 min for the feed, installs, then starts the services) instead of crash-looping.
   Verified on the box by hiding `numpy` and restarting: **no procd instance, zero
   `ModuleNotFoundError`, one log line.** `heal` also **`--force-reinstall`s** when opkg's status DB
-  claims the packages are present but the modules still won't import. See §9 for why not `keep.d`.
+  claims the packages are present but the modules still won't import, and (1.8.2) that reinstall
+  includes `python3-base` / `libpython3-3.11` / `python3-light` when the interpreter never prints
+  the sentinel. See §9 for why not `keep.d`.
+- ✅ **Dead interpreter no longer passes `lcddeps check` (1.8.2, issue #6).** On 4.10.2 a zero-byte
+  `/usr/bin/python3.11` and a damaged stdlib made `python3 -c 'print(...)'` exit 0 with no output,
+  so the guard reported success and the panel stayed on `gl_screen`. `check` now requires stdout
+  `LCDDEPS_OK` after the LCD imports (and the stdlib those scripts import). `install`/`heal`
+  `--force-reinstall` the core Python packages and re-verify. Stubbed in `test/lcddeps.test.sh`
+  (also what `tools/verify.sh` §15 runs on device). Not yet confirmed on hardware.
 - 🧹 `tools/verify.sh` still only checks the menu JSON *parses*; it should also assert
   `get_menu_list` returns it at `level:1` (§8 has the stub).
+- ✅ **Panic restore follows the module, not a hardcoded NA list (1.8.3, issue #11).**
+  `mudimodem-revert panic` restores SA, NSA, and LTE from `cellular.modem info`
+  (4.8 wrapped and 4.10 flat), then `/etc/mudimodem/supported-bands`, then the published
+  RG650V-NA or RG650V-EU list, and only then the NA list with a logged warning. Band
+  writes must return OK and read back before `panic complete`. The unmounted LCD n71
+  toggle uses `mudimodem-revert bands` and will not lock n71, or restore the NA lists,
+  on a module that does not support them. Not run on hardware: no device here, and a
+  live panic must not be fired from the tests.
+- ✅ **Python services survive a keep-settings FOTA (1.8.4).** `mudimodem-collectd` and
+  `mudimodem-speedtestd` defer on `check-runtime` instead of letting procd burn five exit-127
+  respawns before `mudimodem-lcddeps heal` has reinstalled the interpreter. `heal` then starts
+  the enabled daemons; the panel still waits for the full LCD check. Stubbed in
+  `test/lcddeps.test.sh` and `test/pydeps-boot.test.sh`. Not confirmed on hardware.
+- ✅ **Deploy snapshots live under `/etc/mudimodem/rollback` (1.8.4).** Two newest code copies,
+  large files skipped, `/root` is not a destination. `test/rollback.test.sh`. Not confirmed
+  on hardware.
+- ✅ **install.sh defines `fetch`/`grab` before the rollback snapshot (1.8.5, issue #18).**
+  On 1.8.4 the snapshot step was the first caller of `grab`, and the helpers were
+  defined further down the file. POSIX `sh` does not hoist functions, so `set -e`
+  aborted there with `grab: not found` (rc 127). A fresh install or a self-update
+  wrote nothing and left the previous version in place. `fetch` and `grab` now
+  come first. `test/install-order.test.sh` runs the script under stubs through
+  that step and checks every installer shell function is defined before it is
+  called. Not confirmed on hardware.
